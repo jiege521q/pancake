@@ -6,6 +6,7 @@ on:
 
 permissions:
   contents: write
+  actions: write
 
 jobs:
   b:
@@ -19,24 +20,20 @@ jobs:
         git config --global --add safe.directory '*'
         cd scraper
         . $IDF_PATH/export.sh
-        set +e
-        idf.py -DIDF_TARGET=esp32s3 build > /tmp/b.log 2>&1
-        echo "exit=$?"
-        tail -50 /tmp/b.log
+        idf.py -DIDF_TARGET=esp32s3 build > /tmp/b.log 2>&1 || { tail -60 /tmp/b.log; exit 1; }
+        tail -20 /tmp/b.log
     - name: Merge
       shell: bash
       run: |
         cd scraper
         . $IDF_PATH/export.sh
-        set +e
         ls -l build/*.bin || true
         python -m esptool --chip esp32s3 merge-bin -o /tmp/fw.bin \
           --flash_mode dio --flash_freq 80m --flash_size 16MB \
           0x0 build/bootloader/bootloader.bin \
           0x8000 build/partition_table/partition-table.bin \
           0xd000 build/ota_data_initial.bin \
-          0x20000 build/scraper.bin > /tmp/merge.log 2>&1
-        echo "merge_exit=$?"
+          0x20000 build/scraper.bin > /tmp/merge.log 2>&1 || { cat /tmp/merge.log; exit 1; }
         cat /tmp/merge.log
     - name: Report
       if: always()
@@ -53,3 +50,11 @@ jobs:
         git add -f scraper-build-log.txt scraper-merge.log scraper-errors.txt firmware_scraper.bin
         git commit -m "scraper build"
         git push -f origin logs
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: scraper-bin
+        path: |
+          firmware_scraper.bin
+          scraper-errors.txt
+          scraper-build-log.txt
