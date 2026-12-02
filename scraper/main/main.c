@@ -113,6 +113,16 @@ static inline uint16_t rgb565(uint8_t r, uint8_t g, uint8_t b) {
     return (uint16_t)(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3));
 }
 
+/* 按 alpha(0..15) 把 fg 混到 bg 上 */
+static uint16_t blend565(uint16_t fg, uint16_t bg, int a) {
+    int fr = (fg >> 11) & 0x1F, fg_ = (fg >> 5) & 0x3F, fb = fg & 0x1F;
+    int br = (bg >> 11) & 0x1F, bg_ = (bg >> 5) & 0x3F, bb = bg & 0x1F;
+    fr  = (fr  * a + br  * (15 - a) + 7) / 15;
+    fg_ = (fg_ * a + bg_ * (15 - a) + 7) / 15;
+    fb  = (fb  * a + bb  * (15 - a) + 7) / 15;
+    return (uint16_t)((fr << 11) | (fg_ << 5) | fb);
+}
+
 /* 原版参数页配色 */
 #define C_BG       rgb565(6, 20, 32)      /* 0x061420 深蓝底 */
 #define C_TITLE    rgb565(127, 227, 255)   /* 0x7FE3FF 标题青 */
@@ -205,26 +215,27 @@ static int cn_text_width(const char* s) {
     return w;
 }
 
-static void cn_draw_glyph(int x, int y, uint32_t cp, uint16_t fg) {
+static void cn_draw_glyph(int x, int y, uint32_t cp, uint16_t fg, uint16_t bg) {
     int g = cn_lookup(cp);
     if (g < 0) return;
     int w = cn_w[g], h = cn_h[g];
-    int rowbytes = (w + 7) / 8;
+    int rowbytes = (w + 1) / 2;
     for (int r = 0; r < h; r++) {
         for (int c = 0; c < w; c++) {
-            uint8_t byte = cn_bitmap[cn_off[g] + r * rowbytes + c / 8];
-            if ((byte >> (7 - (c & 7))) & 1)
-                lcd_pixel(x + c, y + r, fg);
+            uint8_t byte = cn_bitmap[cn_off[g] + r * rowbytes + c / 2];
+            int a = (c & 1) ? (byte & 0x0F) : (byte >> 4);
+            if (a == 0) continue;
+            lcd_pixel(x + c, y + r, a == 15 ? fg : blend565(fg, bg, a));
         }
     }
 }
 
-static void cn_text(int x, int y, const char* s, uint16_t fg) {
+static void cn_text(int x, int y, const char* s, uint16_t fg, uint16_t bg) {
     while (*s) {
         uint32_t cp = utf8_next(&s);
         int g = cn_lookup(cp);
         if (g >= 0) {
-            cn_draw_glyph(x, y, cp, fg);
+            cn_draw_glyph(x, y, cp, fg, bg);
             x += cn_w[g] + 1;
         }
     }
@@ -248,7 +259,7 @@ static void draw_card(int idx, int sel, const char* text) {
     int tw = cn_text_width(text);
     int tx = CARD_X + (CARD_W - tw) / 2;
     int ty = y + (CARD_H - FONT_CN_LINE_H) / 2;
-    cn_text(tx, ty, text, fg);
+    cn_text(tx, ty, text, fg, bg);
 }
 
 static void screen_refresh(void) {
@@ -257,7 +268,7 @@ static void screen_refresh(void) {
     /* 标题居中 */
     const char* title = "模式 调节";
     int tw = cn_text_width(title);
-    cn_text((LCD_W - tw) / 2, 3, title, C_TITLE);
+    cn_text((LCD_W - tw) / 2, 3, title, C_TITLE, C_BG);
 
     char line[32];
     snprintf(line, sizeof(line), "角度 %d°", down_angle_);
