@@ -1,20 +1,15 @@
 /*
- * 纯刮板控制器 + ST7735S 简单文字屏
- * 去掉小智 / WiFi / 云端 / 语音 / 音频。
+ * 纯刮板控制器 + ST7735S 中文彩屏参数页（裸机，无小智/WiFi/语音/音频）
+ *
+ * 界面（对照原版参数页）：
+ *   标题“模式 调节”；四行竖排卡片：角度 / 舵机速度 / 电机速度 / 霍尔次数
+ *   EC11 按下 = 上下切换光标选择参数项；旋转 = 更改当前选中项数值。
  *
  * 引脚定义（与原固件保持一致）：
  *   屏 ST7735S：SCK=13 MOSI=14 RST=15 DC=17 CS=21 背光=40
- *   舵机信号   GPIO18
- *   电机 PWM   GPIO8
- *   AIN1       GPIO9
- *   AIN2       GPIO10
- *   STBY       GPIO11
- *   霍尔信号   GPIO42
- *   启动键     GPIO4  (另一端 GND)
- *   指示灯     GPIO16 (串 220Ω，另一端 GND)
- *   EC11 A相   GPIO5
- *   EC11 B相   GPIO6
- *   EC11 按下  GPIO7
+ *   舵机信号 GPIO18；电机 PWM GPIO8；AIN1=9 AIN2=10 STBY=11
+ *   霍尔 GPIO42；启动键 GPIO4；指示灯 GPIO16
+ *   EC11 A相=5 B相=6 按下=7
  */
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -27,7 +22,7 @@
 #include <esp_log.h>
 #include <string.h>
 #include <math.h>
-#include "font5x7.h"
+#include "font_cn.h"
 
 static const char* TAG = "Scraper";
 
@@ -70,7 +65,7 @@ static int down_angle_   = 90;
 static int servo_speed_  = 60;
 static int motor_speed_  = 60;
 static int hall_target_  = 3;
-static int edit_mode_     = 0;   /* 0=角度 1=舵速 2=电机速 3=霍尔次数 */
+static int edit_mode_    = 0;   /* 0=角度 1=舵速 2=电机速 3=霍尔次数 */
 
 /* ---------- 运行状态 ---------- */
 static volatile int phase_ = PK_IDLE;
@@ -98,8 +93,7 @@ static uint32_t btn_last_ms_ = 0;
 static uint32_t mode_switch_ms_ = 0;
 static int32_t enc_acc_ = 0;
 
-/* 屏幕反馈消息 */
-static char screen_msg_[32] = "READY";
+static char screen_msg_[32] = "待机";
 
 static uint32_t now_ms(void) {
     return (uint32_t)(esp_timer_get_time() / 1000);
@@ -119,14 +113,16 @@ static inline uint16_t rgb565(uint8_t r, uint8_t g, uint8_t b) {
     return (uint16_t)(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3));
 }
 
-#define C_BLACK   0x0000
-#define C_WHITE   0xFFFF
-#define C_RED     rgb565(255, 0, 0)
-#define C_GREEN   rgb565(0, 255, 0)
-#define C_YELLOW  rgb565(255, 255, 0)
-#define C_CYAN    rgb565(0, 255, 255)
-#define C_BLUE    rgb565(0, 80, 255)
-#define C_GRAY    rgb565(120, 120, 120)
+/* 原版参数页配色 */
+#define C_BG       rgb565(6, 20, 32)      /* 0x061420 深蓝底 */
+#define C_TITLE    rgb565(127, 227, 255)   /* 0x7FE3FF 标题青 */
+#define C_CARD_SEL rgb565(99, 224, 255)    /* 0x63E0FF 选中卡片 */
+#define C_CARD_BG  rgb565(28, 127, 166)    /* 0x1C7FA6 未选卡片 */
+#define C_BRD_SEL  rgb565(255, 255, 255)    /* 选中白边 */
+#define C_BRD_BG   rgb565(10, 42, 58)      /* 未选描边 */
+#define C_TXT_SEL  rgb565(0, 16, 24)       /* 选中深色字 */
+#define C_TXT_BG   rgb565(216, 246, 255)   /* 未选浅色字 */
+#define C_WHITE    0xFFFF
 
 static void lcd_cmd(uint8_t cmd, const void* data, size_t len) {
     esp_lcd_panel_io_tx_param(lcd_io_, cmd, data, len);
@@ -159,167 +155,122 @@ static void lcd_pixel(int x, int y, uint16_t color) {
     lcd_fb_[y * LCD_W + x] = color;
 }
 
-static int glyph_index(char ch) {
-    const char* p = strchr(FONT_ORDER, ch);
-    return p ? (int)(p - FONT_ORDER) : 0;
+static void fill_rect(int x, int y, int w, int h, uint16_t color) {
+    for (int r = 0; r < h; r++)
+        for (int c = 0; c < w; c++)
+            lcd_pixel(x + c, y + r, color);
 }
 
-static void lcd_char(int x, int y, char ch, uint16_t fg, uint16_t bg, int scale) {
-    const unsigned char* g = FONT5X7[glyph_index(ch)];
-    for (int c = 0; c < FONT_W; c++) {
-        for (int r = 0; r < FONT_H; r++) {
-            uint16_t color = (g[c] & (1 << r)) ? fg : bg;
-            for (int dy = 0; dy < scale; dy++)
-                for (int dx = 0; dx < scale; dx++)
-                    lcd_pixel(x + c * scale + dx, y + r * scale + dy, color);
+static void border_rect(int x, int y, int w, int h, uint16_t color, int th) {
+    for (int t = 0; t < th; t++) {
+        for (int c = 0; c < w; c++) {
+            lcd_pixel(x + c, y + t, color);
+            lcd_pixel(x + c, y + h - 1 - t, color);
+        }
+        for (int r = 0; r < h; r++) {
+            lcd_pixel(x + t, y + r, color);
+            lcd_pixel(x + w - 1 - t, y + r, color);
         }
     }
 }
 
-static int lcd_str(int x, int y, const char* s, uint16_t fg, uint16_t bg, int scale) {
-    int cx = x;
-    for (; *s; s++) {
-        lcd_char(cx, y, *s, fg, bg, scale);
-        cx += (FONT_W + 1) * scale;
+/* ---------- 中文字模渲染 ---------- */
+
+static int cn_lookup(uint32_t cp) {
+    for (int i = 0; i < FONT_CN_GLYPHS; i++)
+        if (cn_cp[i] == cp) return i;
+    return -1;
+}
+
+static uint32_t utf8_next(const char** p) {
+    const uint8_t* s = (const uint8_t*)*p;
+    uint8_t c = s[0];
+    uint32_t cp; int len;
+    if (c < 0x80) { cp = c; len = 1; }
+    else if ((c & 0xE0) == 0xC0) { cp = c & 0x1F; len = 2; }
+    else if ((c & 0xF0) == 0xE0) { cp = c & 0x0F; len = 3; }
+    else { cp = c; len = 1; }
+    for (int i = 1; i < len; i++) cp = (cp << 6) | (s[i] & 0x3F);
+    *p = (const char*)(s + len);
+    return cp;
+}
+
+static int cn_text_width(const char* s) {
+    int w = 0;
+    while (*s) {
+        uint32_t cp = utf8_next(&s);
+        int g = cn_lookup(cp);
+        if (g >= 0) w += cn_w[g] + 1;
     }
-    return cx;
+    return w;
 }
 
-static void lcd_init(void) {
-    /* 背光 */
-    gpio_config_t bl = {};
-    bl.pin_bit_mask = 1ULL << LCD_BL_GPIO;
-    bl.mode = GPIO_MODE_OUTPUT;
-    gpio_config(&bl);
-    gpio_set_level(LCD_BL_GPIO, 1);
-
-    /* RST：高 10ms -> 低 100ms -> 高 200ms（与原驱动一致） */
-    gpio_config_t rst = {};
-    rst.pin_bit_mask = 1ULL << LCD_RST_GPIO;
-    rst.mode = GPIO_MODE_OUTPUT;
-    gpio_config(&rst);
-    gpio_set_level(LCD_RST_GPIO, 1);
-    vTaskDelay(pdMS_TO_TICKS(10));
-    gpio_set_level(LCD_RST_GPIO, 0);
-    vTaskDelay(pdMS_TO_TICKS(100));
-    gpio_set_level(LCD_RST_GPIO, 1);
-    vTaskDelay(pdMS_TO_TICKS(200));
-
-    /* SPI 总线（DMA 自动通道） */
-    spi_bus_config_t bus = {};
-    bus.mosi_io_num = LCD_MOSI_GPIO;
-    bus.miso_io_num = -1;
-    bus.sclk_io_num = LCD_SCK_GPIO;
-    bus.quadwp_io_num = -1;
-    bus.quadhd_io_num = -1;
-    bus.max_transfer_sz = sizeof(lcd_tx_);
-    ESP_ERROR_CHECK(spi_bus_initialize(SPI3_HOST, &bus, SPI_DMA_CH_AUTO));
-
-    /* 面板 IO（与原固件 esp_lcd_new_panel_io_spi 一致） */
-    esp_lcd_panel_io_spi_config_t io_cfg = {};
-    io_cfg.cs_gpio_num = LCD_CS_GPIO;
-    io_cfg.dc_gpio_num = LCD_DC_GPIO;
-    io_cfg.spi_mode = 0;
-    io_cfg.pclk_hz = 4 * 1000 * 1000;
-    io_cfg.trans_queue_depth = 10;
-    io_cfg.lcd_cmd_bits = 8;
-    io_cfg.lcd_param_bits = 8;
-    ESP_ERROR_CHECK(esp_lcd_new_panel_io_spi(SPI3_HOST, &io_cfg, &lcd_io_));
-
-    /* ST7735S 初始化序列（取自原固件已验证的 t5_init） */
-    const uint8_t fr1[] = {0x05, 0x3C, 0x3C};
-    const uint8_t fr3[] = {0x05, 0x3C, 0x3C, 0x05, 0x3C, 0x3C};
-    const uint8_t b4[]  = {0x03};
-    const uint8_t pw1[] = {0xA4, 0x04, 0x84};
-    const uint8_t pw2[] = {0xC8};
-    const uint8_t pw3[] = {0x0D, 0x00};
-    const uint8_t pw4[] = {0x8D, 0x2A};
-    const uint8_t pw5[] = {0x8D, 0xEE};
-    const uint8_t vm1[] = {0x1D};
-    const uint8_t gmp[] = {0x0C, 0x0A, 0x06, 0x00, 0x1A, 0x11, 0x0B, 0x0A,
-                           0x0B, 0x0C, 0x19, 0x33, 0x00, 0x06, 0x02, 0x10};
-    const uint8_t gmn[] = {0x0D, 0x0F, 0x03, 0x00, 0x11, 0x0A, 0x06, 0x08,
-                           0x09, 0x0D, 0x1C, 0x3A, 0x00, 0x09, 0x07, 0x10};
-
-    lcd_cmd(0x01, NULL, 0); vTaskDelay(pdMS_TO_TICKS(200));   /* SWRESET */
-    lcd_cmd(0x11, NULL, 0); vTaskDelay(pdMS_TO_TICKS(500));   /* SLPOUT */
-    lcd_cmd(0xB1, fr1, 3);
-    lcd_cmd(0xB2, fr1, 3);
-    lcd_cmd(0xB3, fr3, 6);
-    lcd_cmd(0xB4, b4, 1);
-    lcd_cmd(0xC0, pw1, 3);
-    lcd_cmd(0xC1, pw2, 1);
-    lcd_cmd(0xC2, pw3, 2);
-    lcd_cmd(0xC3, pw4, 2);
-    lcd_cmd(0xC4, pw5, 2);
-    lcd_cmd(0xC5, vm1, 1);
-    lcd_cmd(0x21, NULL, 0);                                    /* INVON 反显 */
-    uint8_t mad[] = {0xC8}; lcd_cmd(0x36, mad, 1);            /* MY|MX|BGR */
-    uint8_t col[] = {0x05}; lcd_cmd(0x3A, col, 1);            /* RGB565 */
-    lcd_cmd(0xE0, gmp, 16);
-    lcd_cmd(0xE1, gmn, 16);
-    lcd_cmd(0x13, NULL, 0); vTaskDelay(pdMS_TO_TICKS(20));   /* NORON */
-    lcd_cmd(0x29, NULL, 0); vTaskDelay(pdMS_TO_TICKS(150));  /* DISPON */
-
-    lcd_clear(C_BLACK);
-    lcd_flush();
-    ESP_LOGI(TAG, "[LCD] ST7735S ready");
-}
-
-/* 屏幕刷新：阶段 / 角度 / 霍尔 / 速度 / 当前调节项 */
-static const char* phase_name(int p) {
-    switch (p) {
-        case PK_IDLE:       return "IDLE";
-        case PK_SERVO_DOWN: return "DOWN";
-        case PK_GAP2:       return "GAP2";
-        case PK_MOTOR_RUN:  return "RUN";
-        case PK_GAP3:       return "GAP3";
-        case PK_SERVO_UP:   return "HOME";
-        default:            return "----";
+static void cn_draw_glyph(int x, int y, uint32_t cp, uint16_t fg) {
+    int g = cn_lookup(cp);
+    if (g < 0) return;
+    int w = cn_w[g], h = cn_h[g];
+    int rowbytes = (w + 7) / 8;
+    for (int r = 0; r < h; r++) {
+        for (int c = 0; c < w; c++) {
+            uint8_t byte = cn_bitmap[cn_off[g] + r * rowbytes + c / 8];
+            if ((byte >> (7 - (c & 7))) & 1)
+                lcd_pixel(x + c, y + r, fg);
+        }
     }
 }
 
-static uint16_t phase_color(int p) {
-    switch (p) {
-        case PK_IDLE:       return C_GREEN;
-        case PK_SERVO_DOWN: return C_YELLOW;
-        case PK_MOTOR_RUN:  return C_CYAN;
-        case PK_SERVO_UP:   return C_BLUE;
-        default:            return C_GRAY;
+static void cn_text(int x, int y, const char* s, uint16_t fg) {
+    while (*s) {
+        uint32_t cp = utf8_next(&s);
+        int g = cn_lookup(cp);
+        if (g >= 0) {
+            cn_draw_glyph(x, y, cp, fg);
+            x += cn_w[g] + 1;
+        }
     }
 }
 
-static const char* mode_name(int m) {
-    switch (m) {
-        case 0: return "ANG";
-        case 1: return "SVO";
-        case 2: return "MOT";
-        default:return "HAL";
-    }
+/* ================= 界面绘制 ================= */
+
+#define CARD_X    5
+#define CARD_W    118
+#define CARD_H    32
+#define CARD_Y0   21
+#define CARD_DY   34
+
+static void draw_card(int idx, int sel, const char* text) {
+    int y = CARD_Y0 + idx * CARD_DY;
+    uint16_t bg   = sel ? C_CARD_SEL : C_CARD_BG;
+    uint16_t brd  = sel ? C_BRD_SEL  : C_BRD_BG;
+    uint16_t fg   = sel ? C_TXT_SEL  : C_TXT_BG;
+    fill_rect(CARD_X, y, CARD_W, CARD_H, bg);
+    border_rect(CARD_X, y, CARD_W, CARD_H, brd, 2);
+    int tw = cn_text_width(text);
+    int tx = CARD_X + (CARD_W - tw) / 2;
+    int ty = y + (CARD_H - FONT_CN_LINE_H) / 2;
+    cn_text(tx, ty, text, fg);
 }
 
 static void screen_refresh(void) {
-    lcd_clear(C_BLACK);
+    lcd_clear(C_BG);
 
-    lcd_str(6, 6, phase_name(phase_), phase_color(phase_), C_BLACK, 2);
+    /* 标题居中 */
+    const char* title = "模式 调节";
+    int tw = cn_text_width(title);
+    cn_text((LCD_W - tw) / 2, 3, title, C_TITLE);
 
     char line[32];
-    snprintf(line, sizeof(line), "ANG %d", down_angle_);
-    lcd_str(6, 34, line, C_WHITE, C_BLACK, 2);
+    snprintf(line, sizeof(line), "角度 %d°", down_angle_);
+    draw_card(0, edit_mode_ == 0, line);
 
-    snprintf(line, sizeof(line), "HALL %ld/%d", hall_count_, hall_target_);
-    lcd_str(6, 58, line, C_WHITE, C_BLACK, 2);
+    snprintf(line, sizeof(line), "舵机速度 %d", servo_speed_);
+    draw_card(1, edit_mode_ == 1, line);
 
-    snprintf(line, sizeof(line), "SPD %d", motor_speed_);
-    lcd_str(6, 82, line, C_WHITE, C_BLACK, 2);
+    snprintf(line, sizeof(line), "电机速度 %d%%", motor_speed_);
+    draw_card(2, edit_mode_ == 2, line);
 
-    snprintf(line, sizeof(line), "SET %s %d", mode_name(edit_mode_),
-             edit_mode_ == 0 ? down_angle_ :
-             edit_mode_ == 1 ? servo_speed_ :
-             edit_mode_ == 2 ? motor_speed_ : hall_target_);
-    lcd_str(6, 106, line, C_GRAY, C_BLACK, 2);
-
-    lcd_str(6, 132, screen_msg_, C_YELLOW, C_BLACK, 1);
+    snprintf(line, sizeof(line), "霍尔 %d 次", hall_target_);
+    draw_card(3, edit_mode_ == 3, line);
 
     lcd_flush();
 }
@@ -404,7 +355,7 @@ static bool start(void) {
     servo_last_ms_ = now_ms();
     phase_ = PK_SERVO_DOWN;
     phase_t_ = now_ms();
-    snprintf(screen_msg_, sizeof(screen_msg_), "START");
+    snprintf(screen_msg_, sizeof(screen_msg_), "运行");
     ESP_LOGI(TAG, "开始循环（START）舵机下降 目标=%d 度", down_angle_);
     return true;
 }
@@ -415,7 +366,7 @@ static void stop(void) {
     servo_target_ = 0.0f;
     servo_moving_ = true;
     servo_last_ms_ = now_ms();
-    snprintf(screen_msg_, sizeof(screen_msg_), "STOP");
+    snprintf(screen_msg_, sizeof(screen_msg_), "停止");
     ESP_LOGI(TAG, "停止（STOP），电机断电 舵机归位 0 度");
 }
 
@@ -509,7 +460,7 @@ static void state_machine(uint32_t now) {
                 motor_off();
                 phase_ = PK_GAP3;
                 phase_t_ = now;
-                snprintf(screen_msg_, sizeof(screen_msg_), "DONE");
+                snprintf(screen_msg_, sizeof(screen_msg_), "完成");
                 ESP_LOGI(TAG, "阶段：电机停止 已计霍尔=%ld 次（%s）",
                          hall_count_, hall_done ? "hall done" : "no pulse protect");
             }
@@ -610,6 +561,87 @@ static void init_pwm(void) {
     servo_write(0.0f);
 }
 
+static void lcd_init(void) {
+    /* 背光 */
+    gpio_config_t bl = {};
+    bl.pin_bit_mask = 1ULL << LCD_BL_GPIO;
+    bl.mode = GPIO_MODE_OUTPUT;
+    gpio_config(&bl);
+    gpio_set_level(LCD_BL_GPIO, 1);
+
+    /* RST：高 10ms -> 低 100ms -> 高 200ms */
+    gpio_config_t rst = {};
+    rst.pin_bit_mask = 1ULL << LCD_RST_GPIO;
+    rst.mode = GPIO_MODE_OUTPUT;
+    gpio_config(&rst);
+    gpio_set_level(LCD_RST_GPIO, 1);
+    vTaskDelay(pdMS_TO_TICKS(10));
+    gpio_set_level(LCD_RST_GPIO, 0);
+    vTaskDelay(pdMS_TO_TICKS(100));
+    gpio_set_level(LCD_RST_GPIO, 1);
+    vTaskDelay(pdMS_TO_TICKS(200));
+
+    /* SPI 总线（DMA 自动通道） */
+    spi_bus_config_t bus = {};
+    bus.mosi_io_num = LCD_MOSI_GPIO;
+    bus.miso_io_num = -1;
+    bus.sclk_io_num = LCD_SCK_GPIO;
+    bus.quadwp_io_num = -1;
+    bus.quadhd_io_num = -1;
+    bus.max_transfer_sz = sizeof(lcd_tx_);
+    ESP_ERROR_CHECK(spi_bus_initialize(SPI3_HOST, &bus, SPI_DMA_CH_AUTO));
+
+    /* 面板 IO（与原固件 esp_lcd_new_panel_io_spi 一致） */
+    esp_lcd_panel_io_spi_config_t io_cfg = {};
+    io_cfg.cs_gpio_num = LCD_CS_GPIO;
+    io_cfg.dc_gpio_num = LCD_DC_GPIO;
+    io_cfg.spi_mode = 0;
+    io_cfg.pclk_hz = 4 * 1000 * 1000;
+    io_cfg.trans_queue_depth = 10;
+    io_cfg.lcd_cmd_bits = 8;
+    io_cfg.lcd_param_bits = 8;
+    ESP_ERROR_CHECK(esp_lcd_new_panel_io_spi(SPI3_HOST, &io_cfg, &lcd_io_));
+
+    /* ST7735S 初始化序列（取自原固件已验证的 t5_init） */
+    const uint8_t fr1[] = {0x05, 0x3C, 0x3C};
+    const uint8_t fr3[] = {0x05, 0x3C, 0x3C, 0x05, 0x3C, 0x3C};
+    const uint8_t b4[]  = {0x03};
+    const uint8_t pw1[] = {0xA4, 0x04, 0x84};
+    const uint8_t pw2[] = {0xC8};
+    const uint8_t pw3[] = {0x0D, 0x00};
+    const uint8_t pw4[] = {0x8D, 0x2A};
+    const uint8_t pw5[] = {0x8D, 0xEE};
+    const uint8_t vm1[] = {0x1D};
+    const uint8_t gmp[] = {0x0C, 0x0A, 0x06, 0x00, 0x1A, 0x11, 0x0B, 0x0A,
+                           0x0B, 0x0C, 0x19, 0x33, 0x00, 0x06, 0x02, 0x10};
+    const uint8_t gmn[] = {0x0D, 0x0F, 0x03, 0x00, 0x11, 0x0A, 0x06, 0x08,
+                           0x09, 0x0D, 0x1C, 0x3A, 0x00, 0x09, 0x07, 0x10};
+
+    lcd_cmd(0x01, NULL, 0); vTaskDelay(pdMS_TO_TICKS(200));
+    lcd_cmd(0x11, NULL, 0); vTaskDelay(pdMS_TO_TICKS(500));
+    lcd_cmd(0xB1, fr1, 3);
+    lcd_cmd(0xB2, fr1, 3);
+    lcd_cmd(0xB3, fr3, 6);
+    lcd_cmd(0xB4, b4, 1);
+    lcd_cmd(0xC0, pw1, 3);
+    lcd_cmd(0xC1, pw2, 1);
+    lcd_cmd(0xC2, pw3, 2);
+    lcd_cmd(0xC3, pw4, 2);
+    lcd_cmd(0xC4, pw5, 2);
+    lcd_cmd(0xC5, vm1, 1);
+    lcd_cmd(0x21, NULL, 0);
+    uint8_t mad[] = {0xC8}; lcd_cmd(0x36, mad, 1);
+    uint8_t col[] = {0x05}; lcd_cmd(0x3A, col, 1);
+    lcd_cmd(0xE0, gmp, 16);
+    lcd_cmd(0xE1, gmn, 16);
+    lcd_cmd(0x13, NULL, 0); vTaskDelay(pdMS_TO_TICKS(20));
+    lcd_cmd(0x29, NULL, 0); vTaskDelay(pdMS_TO_TICKS(150));
+
+    lcd_clear(C_BG);
+    lcd_flush();
+    ESP_LOGI(TAG, "[LCD] ST7735S ready");
+}
+
 static void controller_task(void* arg) {
     (void)arg;
     uint32_t led_t = 0, hb_t = 0, lcd_t = 0;
@@ -640,8 +672,7 @@ static void controller_task(void* arg) {
             if (now - mode_switch_ms_ >= 250) {
                 mode_switch_ms_ = now;
                 edit_mode_ = (edit_mode_ + 1) % 4;
-                snprintf(screen_msg_, sizeof(screen_msg_), "MODE %d", edit_mode_);
-                ESP_LOGI(TAG, "切换调节模式=%d", edit_mode_);
+                ESP_LOGI(TAG, "切换光标到参数项=%d", edit_mode_);
             }
         }
 
