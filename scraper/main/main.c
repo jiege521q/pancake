@@ -655,7 +655,7 @@ static void lcd_init(void) {
 
 static void controller_task(void* arg) {
     (void)arg;
-    uint32_t led_t = 0, hb_t = 0, lcd_t = 0;
+    uint32_t led_t = 0, hb_t = 0;
     ESP_LOGI(TAG, "[启动] 纯刮板控制器就绪 角度=%d 舵速=%d 电机速=%d 霍尔=%d",
              down_angle_, servo_speed_, motor_speed_, hall_target_);
 
@@ -699,12 +699,16 @@ static void controller_task(void* arg) {
                 gpio_set_level(BUTTON_LED_GPIO, 1);
         }
 
-        if (now - lcd_t > 200) {
-            lcd_t = now;
-            screen_refresh();
-        }
-
         vTaskDelay(pdMS_TO_TICKS(10));
+    }
+}
+
+/* 屏幕刷新独立任务：整屏 SPI 刷新不占用控制循环，避免舵机/按键被阻塞 */
+static void lcd_task(void* arg) {
+    (void)arg;
+    while (true) {
+        screen_refresh();
+        vTaskDelay(pdMS_TO_TICKS(200));
     }
 }
 
@@ -713,4 +717,5 @@ void app_main(void) {
     init_pwm();
     lcd_init();
     xTaskCreate(controller_task, "scraper", 4096, NULL, 5, NULL);
+    xTaskCreate(lcd_task, "scraper_lcd", 4096, NULL, 3, NULL);
 }
