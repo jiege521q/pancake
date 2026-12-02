@@ -1,14 +1,17 @@
 /*
- * 纯刮板控制器（去掉小智/WiFi/音频/屏幕）
- * 引脚与原固件完全一致：
+ * 纯刮板控制器 + ST7735S 简单文字屏
+ * 去掉小智 / WiFi / 云端 / 语音 / 音频。
+ *
+ * 引脚定义（与原固件保持一致）：
+ *   屏 ST7735S：SCK=13 MOSI=14 RST=15 DC=17 CS=21 背光=40
  *   舵机信号   GPIO18
  *   电机 PWM   GPIO8
  *   AIN1       GPIO9
  *   AIN2       GPIO10
  *   STBY       GPIO11
  *   霍尔信号   GPIO42
- *   启动键     GPIO4   (另一端 GND)
- *   指示灯     GPIO16  (串 220Ω，另一端 GND)
+ *   启动键     GPIO4  (另一端 GND)
+ *   指示灯     GPIO16 (串 220Ω，另一端 GND)
  *   EC11 A相   GPIO5
  *   EC11 B相   GPIO6
  *   EC11 按下  GPIO7
@@ -17,14 +20,26 @@
 #include <freertos/task.h>
 #include <driver/gpio.h>
 #include <driver/ledc.h>
+#include <driver/spi_master.h>
 #include <esp_timer.h>
 #include <esp_log.h>
 #include <string.h>
 #include <math.h>
+#include "font5x7.h"
 
 static const char* TAG = "Scraper";
 
-/* ---------- 引脚定义（不改动） ---------- */
+/* ---------- 屏幕引脚 ---------- */
+#define LCD_SCK_GPIO   13
+#define LCD_MOSI_GPIO  14
+#define LCD_CS_GPIO    21
+#define LCD_DC_GPIO    17
+#define LCD_RST_GPIO   15
+#define LCD_BL_GPIO    40
+#define LCD_W          128
+#define LCD_H          160
+
+/* ---------- 控制引脚 ---------- */
 #define SERVO_GPIO        18
 #define MOTOR_PWM_GPIO    8
 #define MOTOR_AIN1_GPIO   9
@@ -53,7 +68,7 @@ static int down_angle_   = 90;
 static int servo_speed_  = 60;
 static int motor_speed_  = 60;
 static int hall_target_  = 3;
-static int edit_mode_    = 0;   /* 0=角度 1=舵速 2=电机速 3=霍尔次数 */
+static int edit_mode_     = 0;   /* 0=角度 1=舵速 2=电机速 3=霍尔次数 */
 
 /* ---------- 运行状态 ---------- */
 static volatile int phase_ = PK_IDLE;
@@ -81,6 +96,9 @@ static uint32_t btn_last_ms_ = 0;
 static uint32_t mode_switch_ms_ = 0;
 static int32_t enc_acc_ = 0;
 
+/* 屏幕反馈消息 */
+static char screen_msg_[32] = "READY";
+
 static uint32_t now_ms(void) {
     return (uint32_t)(esp_timer_get_time() / 1000);
 }
@@ -89,7 +107,214 @@ static int clamp_i(int v, int lo, int hi) {
     return v < lo ? lo : (v > hi ? hi : v);
 }
 
-/* ---------- 中断 ---------- */
+/* ================= 屏幕驱动 ================= */
+
+static spi_device_handle_t lcd_dev_ = NULL;
+static uint16_t lcd_fb_[LCD_W * LCD_H];
+
+static inline uint16_t rgb565(uint8_t r, uint8_t g, uint8_t b) {
+    return (uint16_t)(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3));
+}
+
+#define C_BLACK   0x0000
+#define C_WHITE   0xFFFF
+#define C_RED     rgb565(255, 0, 0)
+#define C_GREEN   rgb565(0, 255, 0)
+#define C_YELLOW  rgb565(255, 255, 0)
+#define C_CYAN    rgb565(0, 255, 255)
+#define C_BLUE    rgb565(0, 80, 255)
+#define C_GRAY    rgb565(120, 120, 120)
+
+static void lcd_write_cmd(uint8_t cmd) {
+    gpio_set_level(LCD_DC_GPIO, 0);
+    spi_transaction_t t = {};
+    t.length = 8;
+    t.tx_buffer = &cmd;
+    spi_device_transmit(lcd_dev_, &t);
+}
+
+static void lcd_write_data(const void* buf, int len) {
+    gpio_set_level(LCD_DC_GPIO, 1);
+    spi_transaction_t t = {};
+    t.length = len * 8;
+    t.tx_buffer = buf;
+    spi_device_transmit(lcd_dev_, &t);
+}
+
+static void lcd_set_window(uint8_t x0, uint8_t y0, uint8_t x1, uint8_t y1) {
+    lcd_write_cmd(0x2A);
+    uint8_t d[4] = {0, x0, 0, x1};
+    lcd_write_data(d, 4);
+    lcd_write_cmd(0x2B);
+    uint8_t e[4] = {0, y0, 0, y1};
+    lcd_write_data(e, 4);
+    lcd_write_cmd(0x2C);
+}
+
+static void lcd_flush(void) {
+    lcd_set_window(0, 0, LCD_W - 1, LCD_H - 1);
+    lcd_write_data(lcd_fb_, sizeof(lcd_fb_));
+}
+
+static void lcd_clear(uint16_t color) {
+    for (int i = 0; i < LCD_W * LCD_H; i++) lcd_fb_[i] = color;
+}
+
+static void lcd_pixel(int x, int y, uint16_t color) {
+    if (x < 0 || x >= LCD_W || y < 0 || y >= LCD_H) return;
+    lcd_fb_[y * LCD_W + x] = color;
+}
+
+static int glyph_index(char ch) {
+    const char* p = strchr(FONT_ORDER, ch);
+    return p ? (int)(p - FONT_ORDER) : 0;
+}
+
+static void lcd_char(int x, int y, char ch, uint16_t fg, uint16_t bg, int scale) {
+    const unsigned char* g = FONT5X7[glyph_index(ch)];
+    for (int c = 0; c < FONT_W; c++) {
+        for (int r = 0; r < FONT_H; r++) {
+            uint16_t color = (g[c] & (1 << r)) ? fg : bg;
+            for (int dy = 0; dy < scale; dy++)
+                for (int dx = 0; dx < scale; dx++)
+                    lcd_pixel(x + c * scale + dx, y + r * scale + dy, color);
+        }
+    }
+}
+
+static int lcd_str(int x, int y, const char* s, uint16_t fg, uint16_t bg, int scale) {
+    int cx = x;
+    for (; *s; s++) {
+        lcd_char(cx, y, *s, fg, bg, scale);
+        cx += (FONT_W + 1) * scale;
+    }
+    return cx;
+}
+
+static void lcd_init(void) {
+    /* 背光 */
+    gpio_config_t bl = {};
+    bl.pin_bit_mask = 1ULL << LCD_BL_GPIO;
+    bl.mode = GPIO_MODE_OUTPUT;
+    gpio_config(&bl);
+    gpio_set_level(LCD_BL_GPIO, 1);
+
+    /* RST */
+    gpio_config_t rst = {};
+    rst.pin_bit_mask = 1ULL << LCD_RST_GPIO;
+    rst.mode = GPIO_MODE_OUTPUT;
+    gpio_config(&rst);
+    gpio_set_level(LCD_RST_GPIO, 0);
+    vTaskDelay(pdMS_TO_TICKS(20));
+    gpio_set_level(LCD_RST_GPIO, 1);
+    vTaskDelay(pdMS_TO_TICKS(120));
+
+    /* SPI 总线 */
+    spi_bus_config_t bus = {};
+    bus.mosi_io_num = LCD_MOSI_GPIO;
+    bus.miso_io_num = -1;
+    bus.sclk_io_num = LCD_SCK_GPIO;
+    bus.quadwp_io_num = -1;
+    bus.quadhd_io_num = -1;
+    bus.max_transfer_sz = sizeof(lcd_fb_);
+    spi_bus_initialize(SPI3_HOST, &bus, SPI_DMA_DISABLED);
+
+    spi_device_interface_config_t dev = {};
+    dev.spics_io_num = LCD_CS_GPIO;
+    dev.clock_speed_hz = 4 * 1000 * 1000;
+    dev.mode = 0;
+    dev.queue_size = 7;
+    spi_bus_add_device(SPI3_HOST, &dev, &lcd_dev_);
+
+    /* DC */
+    gpio_config_t dc = {};
+    dc.pin_bit_mask = 1ULL << LCD_DC_GPIO;
+    dc.mode = GPIO_MODE_OUTPUT;
+    gpio_config(&dc);
+
+    /* ST7735S 初始化序列 */
+    lcd_write_cmd(0x01); vTaskDelay(pdMS_TO_TICKS(120));   /* SWRESET */
+    lcd_write_cmd(0x11); vTaskDelay(pdMS_TO_TICKS(120));   /* SLPOUT */
+    uint8_t b1[] = {0x05, 0x3C, 0x3C}; lcd_write_data(b1, 3);
+    uint8_t b2[] = {0x05, 0x3C, 0x3C}; lcd_write_data(b2, 3);
+    uint8_t b3[] = {0x05, 0x3C, 0x3C, 0x05, 0x3C, 0x3C}; lcd_write_data(b3, 6);
+    lcd_write_cmd(0xB4); uint8_t b4[] = {0x03}; lcd_write_data(b4, 1);
+    lcd_write_cmd(0xC0); uint8_t c0[] = {0x28, 0x08}; lcd_write_data(c0, 2);
+    lcd_write_cmd(0xC1); uint8_t c1[] = {0x00}; lcd_write_data(c1, 1);
+    lcd_write_cmd(0xC2); uint8_t c2[] = {0x40, 0x08}; lcd_write_data(c2, 2);
+    lcd_write_cmd(0xC3); uint8_t c3[] = {0x80, 0x80}; lcd_write_data(c3, 2);
+    lcd_write_cmd(0xC4); uint8_t c4[] = {0x80, 0x80}; lcd_write_data(c4, 2);
+    lcd_write_cmd(0xC5); uint8_t c5[] = {0x18}; lcd_write_data(c5, 1);
+    lcd_write_cmd(0x20);                                   /* INVOFF */
+    lcd_write_cmd(0x3A); uint8_t col[] = {0x05}; lcd_write_data(col, 1); /* RGB565 */
+    lcd_write_cmd(0x36); uint8_t mad[] = {0xC0}; lcd_write_data(mad, 1); /* MX+MY */
+    lcd_write_cmd(0x29); vTaskDelay(pdMS_TO_TICKS(20));   /* DISPON */
+
+    lcd_clear(C_BLACK);
+    lcd_flush();
+    ESP_LOGI(TAG, "[LCD] ST7735S ready");
+}
+
+/* 屏幕刷新：阶段 / 角度 / 霍尔 / 速度 / 当前调节项 */
+static const char* phase_name(int p) {
+    switch (p) {
+        case PK_IDLE:       return "IDLE";
+        case PK_SERVO_DOWN: return "DOWN";
+        case PK_GAP2:       return "GAP2";
+        case PK_MOTOR_RUN:  return "RUN";
+        case PK_GAP3:       return "GAP3";
+        case PK_SERVO_UP:   return "HOME";
+        default:            return "----";
+    }
+}
+
+static uint16_t phase_color(int p) {
+    switch (p) {
+        case PK_IDLE:       return C_GREEN;
+        case PK_SERVO_DOWN: return C_YELLOW;
+        case PK_MOTOR_RUN:  return C_CYAN;
+        case PK_SERVO_UP:   return C_BLUE;
+        default:            return C_GRAY;
+    }
+}
+
+static const char* mode_name(int m) {
+    switch (m) {
+        case 0: return "ANG";
+        case 1: return "SVO";
+        case 2: return "MOT";
+        default:return "HAL";
+    }
+}
+
+static void screen_refresh(void) {
+    lcd_clear(C_BLACK);
+
+    lcd_str(6, 6, phase_name(phase_), phase_color(phase_), C_BLACK, 2);
+
+    char line[32];
+    snprintf(line, sizeof(line), "ANG %d", down_angle_);
+    lcd_str(6, 34, line, C_WHITE, C_BLACK, 2);
+
+    snprintf(line, sizeof(line), "HALL %ld/%d", hall_count_, hall_target_);
+    lcd_str(6, 58, line, C_WHITE, C_BLACK, 2);
+
+    snprintf(line, sizeof(line), "SPD %d", motor_speed_);
+    lcd_str(6, 82, line, C_WHITE, C_BLACK, 2);
+
+    snprintf(line, sizeof(line), "SET %s %d", mode_name(edit_mode_),
+             edit_mode_ == 0 ? down_angle_ :
+             edit_mode_ == 1 ? servo_speed_ :
+             edit_mode_ == 2 ? motor_speed_ : hall_target_);
+    lcd_str(6, 106, line, C_GRAY, C_BLACK, 2);
+
+    lcd_str(6, 132, screen_msg_, C_YELLOW, C_BLACK, 1);
+
+    lcd_flush();
+}
+
+/* ================= 中断 ================= */
+
 static void start_btn_isr(void* arg) {
     (void)arg;
     int64_t now = esp_timer_get_time();
@@ -127,7 +352,8 @@ static void hall_isr(void* arg) {
     hall_total_++;
 }
 
-/* ---------- 执行器 ---------- */
+/* ================= 执行器 ================= */
+
 static void servo_write(float angle) {
     if (angle < 0) angle = 0;
     if (angle > 180) angle = 180;
@@ -153,7 +379,8 @@ static void motor_off(void) {
     gpio_set_level(MOTOR_AIN2_GPIO, 1);
 }
 
-/* ---------- 启停 ---------- */
+/* ================= 启停 ================= */
+
 static bool start(void) {
     if (phase_ != PK_IDLE) {
         ESP_LOGW(TAG, "已经在运行中，忽略本次开始指令");
@@ -166,6 +393,7 @@ static bool start(void) {
     servo_last_ms_ = now_ms();
     phase_ = PK_SERVO_DOWN;
     phase_t_ = now_ms();
+    snprintf(screen_msg_, sizeof(screen_msg_), "START");
     ESP_LOGI(TAG, "开始循环（START）舵机下降 目标=%d 度", down_angle_);
     return true;
 }
@@ -176,10 +404,12 @@ static void stop(void) {
     servo_target_ = 0.0f;
     servo_moving_ = true;
     servo_last_ms_ = now_ms();
+    snprintf(screen_msg_, sizeof(screen_msg_), "STOP");
     ESP_LOGI(TAG, "停止（STOP），电机断电 舵机归位 0 度");
 }
 
-/* ---------- 旋钮调参 ---------- */
+/* ================= 旋钮调参 ================= */
+
 static void set_param(const char* name, int v) {
     if (!strcmp(name, "angle")) down_angle_  = clamp_i(v, 0, 180);
     else if (!strcmp(name, "servo")) servo_speed_ = clamp_i(v, 5, 180);
@@ -212,7 +442,8 @@ static void handle_encoder(void) {
              edit_mode_, down_angle_, servo_speed_, motor_speed_, hall_target_);
 }
 
-/* ---------- 舵机步进 ---------- */
+/* ================= 舵机步进 ================= */
+
 static void servo_tick(uint32_t now) {
     float dt = (now - servo_last_ms_) / 1000.0f;
     servo_last_ms_ = now;
@@ -240,7 +471,8 @@ static void servo_tick(uint32_t now) {
     }
 }
 
-/* ---------- 状态机 ---------- */
+/* ================= 状态机 ================= */
+
 static void state_machine(uint32_t now) {
     switch (phase_) {
         case PK_IDLE:
@@ -266,6 +498,7 @@ static void state_machine(uint32_t now) {
                 motor_off();
                 phase_ = PK_GAP3;
                 phase_t_ = now;
+                snprintf(screen_msg_, sizeof(screen_msg_), "DONE");
                 ESP_LOGI(TAG, "阶段：电机停止 已计霍尔=%ld 次（%s）",
                          hall_count_, hall_done ? "hall done" : "no pulse protect");
             }
@@ -295,7 +528,8 @@ static void state_machine(uint32_t now) {
     }
 }
 
-/* ---------- 初始化 ---------- */
+/* ================= 初始化 ================= */
+
 static void init_gpio(void) {
     gpio_config_t out = {};
     out.mode = GPIO_MODE_OUTPUT;
@@ -367,7 +601,7 @@ static void init_pwm(void) {
 
 static void controller_task(void* arg) {
     (void)arg;
-    uint32_t led_t = 0, hb_t = 0;
+    uint32_t led_t = 0, hb_t = 0, lcd_t = 0;
     ESP_LOGI(TAG, "[启动] 纯刮板控制器就绪 角度=%d 舵速=%d 电机速=%d 霍尔=%d",
              down_angle_, servo_speed_, motor_speed_, hall_target_);
 
@@ -395,6 +629,7 @@ static void controller_task(void* arg) {
             if (now - mode_switch_ms_ >= 250) {
                 mode_switch_ms_ = now;
                 edit_mode_ = (edit_mode_ + 1) % 4;
+                snprintf(screen_msg_, sizeof(screen_msg_), "MODE %d", edit_mode_);
                 ESP_LOGI(TAG, "切换调节模式=%d", edit_mode_);
             }
         }
@@ -411,6 +646,11 @@ static void controller_task(void* arg) {
                 gpio_set_level(BUTTON_LED_GPIO, 1);
         }
 
+        if (now - lcd_t > 200) {
+            lcd_t = now;
+            screen_refresh();
+        }
+
         vTaskDelay(pdMS_TO_TICKS(10));
     }
 }
@@ -418,5 +658,6 @@ static void controller_task(void* arg) {
 void app_main(void) {
     init_gpio();
     init_pwm();
+    lcd_init();
     xTaskCreate(controller_task, "scraper", 4096, NULL, 5, NULL);
 }

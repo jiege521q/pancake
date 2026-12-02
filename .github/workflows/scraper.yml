@@ -22,13 +22,14 @@ jobs:
         set +e
         idf.py -DIDF_TARGET=esp32s3 build > /tmp/b.log 2>&1
         echo "exit=$?"
-        tail -40 /tmp/b.log
+        tail -50 /tmp/b.log
     - name: Merge
       shell: bash
       run: |
         cd scraper
         . $IDF_PATH/export.sh
         set +e
+        ls -l build/*.bin || true
         python -m esptool --chip esp32s3 merge-bin -o /tmp/fw.bin \
           --flash_mode dio --flash_freq 80m --flash_size 16MB \
           0x1000 build/bootloader/bootloader.bin \
@@ -43,7 +44,7 @@ jobs:
         set +e
         cp /tmp/b.log scraper-build-log.txt
         cp /tmp/merge.log scraper-merge.log
-        grep -E "error:|fatal error" /tmp/b.log | head -n 200 > scraper-errors.txt
+        grep -E "error:|fatal error|undefined reference" /tmp/b.log | head -n 200 > scraper-errors.txt
         [ -f /tmp/fw.bin ] && cp /tmp/fw.bin firmware_scraper.bin
         git config user.name "build-bot"
         git config user.email "bot@example.com"
