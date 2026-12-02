@@ -111,6 +111,7 @@ static int clamp_i(int v, int lo, int hi) {
 
 static spi_device_handle_t lcd_dev_ = NULL;
 static uint16_t lcd_fb_[LCD_W * LCD_H];
+static uint8_t  lcd_tx_[LCD_W * LCD_H * 2];
 
 static inline uint16_t rgb565(uint8_t r, uint8_t g, uint8_t b) {
     return (uint16_t)(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3));
@@ -153,7 +154,13 @@ static void lcd_set_window(uint8_t x0, uint8_t y0, uint8_t x1, uint8_t y1) {
 
 static void lcd_flush(void) {
     lcd_set_window(0, 0, LCD_W - 1, LCD_H - 1);
-    lcd_write_data(lcd_fb_, sizeof(lcd_fb_));
+    int n = LCD_W * LCD_H;
+    for (int i = 0; i < n; i++) {
+        uint16_t c = lcd_fb_[i];
+        lcd_tx_[i * 2]     = (uint8_t)(c >> 8);
+        lcd_tx_[i * 2 + 1] = (uint8_t)(c & 0xFF);
+    }
+    lcd_write_data(lcd_tx_, sizeof(lcd_tx_));
 }
 
 static void lcd_clear(uint16_t color) {
@@ -199,32 +206,34 @@ static void lcd_init(void) {
     gpio_config(&bl);
     gpio_set_level(LCD_BL_GPIO, 1);
 
-    /* RST */
+    /* RST：高 10ms -> 低 100ms -> 高 200ms（与原驱动一致） */
     gpio_config_t rst = {};
     rst.pin_bit_mask = 1ULL << LCD_RST_GPIO;
     rst.mode = GPIO_MODE_OUTPUT;
     gpio_config(&rst);
-    gpio_set_level(LCD_RST_GPIO, 0);
-    vTaskDelay(pdMS_TO_TICKS(20));
     gpio_set_level(LCD_RST_GPIO, 1);
-    vTaskDelay(pdMS_TO_TICKS(120));
+    vTaskDelay(pdMS_TO_TICKS(10));
+    gpio_set_level(LCD_RST_GPIO, 0);
+    vTaskDelay(pdMS_TO_TICKS(100));
+    gpio_set_level(LCD_RST_GPIO, 1);
+    vTaskDelay(pdMS_TO_TICKS(200));
 
-    /* SPI 总线 */
+    /* SPI 总线（DMA 自动通道） */
     spi_bus_config_t bus = {};
     bus.mosi_io_num = LCD_MOSI_GPIO;
     bus.miso_io_num = -1;
     bus.sclk_io_num = LCD_SCK_GPIO;
     bus.quadwp_io_num = -1;
     bus.quadhd_io_num = -1;
-    bus.max_transfer_sz = sizeof(lcd_fb_);
-    spi_bus_initialize(SPI3_HOST, &bus, SPI_DMA_DISABLED);
+    bus.max_transfer_sz = sizeof(lcd_tx_);
+    ESP_ERROR_CHECK(spi_bus_initialize(SPI3_HOST, &bus, SPI_DMA_CH_AUTO));
 
     spi_device_interface_config_t dev = {};
     dev.spics_io_num = LCD_CS_GPIO;
     dev.clock_speed_hz = 4 * 1000 * 1000;
     dev.mode = 0;
     dev.queue_size = 7;
-    spi_bus_add_device(SPI3_HOST, &dev, &lcd_dev_);
+    ESP_ERROR_CHECK(spi_bus_add_device(SPI3_HOST, &dev, &lcd_dev_));
 
     /* DC */
     gpio_config_t dc = {};
@@ -232,23 +241,40 @@ static void lcd_init(void) {
     dc.mode = GPIO_MODE_OUTPUT;
     gpio_config(&dc);
 
-    /* ST7735S 初始化序列 */
-    lcd_write_cmd(0x01); vTaskDelay(pdMS_TO_TICKS(120));   /* SWRESET */
-    lcd_write_cmd(0x11); vTaskDelay(pdMS_TO_TICKS(120));   /* SLPOUT */
-    uint8_t b1[] = {0x05, 0x3C, 0x3C}; lcd_write_data(b1, 3);
-    uint8_t b2[] = {0x05, 0x3C, 0x3C}; lcd_write_data(b2, 3);
-    uint8_t b3[] = {0x05, 0x3C, 0x3C, 0x05, 0x3C, 0x3C}; lcd_write_data(b3, 6);
-    lcd_write_cmd(0xB4); uint8_t b4[] = {0x03}; lcd_write_data(b4, 1);
-    lcd_write_cmd(0xC0); uint8_t c0[] = {0x28, 0x08}; lcd_write_data(c0, 2);
-    lcd_write_cmd(0xC1); uint8_t c1[] = {0x00}; lcd_write_data(c1, 1);
-    lcd_write_cmd(0xC2); uint8_t c2[] = {0x40, 0x08}; lcd_write_data(c2, 2);
-    lcd_write_cmd(0xC3); uint8_t c3[] = {0x80, 0x80}; lcd_write_data(c3, 2);
-    lcd_write_cmd(0xC4); uint8_t c4[] = {0x80, 0x80}; lcd_write_data(c4, 2);
-    lcd_write_cmd(0xC5); uint8_t c5[] = {0x18}; lcd_write_data(c5, 1);
-    lcd_write_cmd(0x20);                                   /* INVOFF */
-    lcd_write_cmd(0x3A); uint8_t col[] = {0x05}; lcd_write_data(col, 1); /* RGB565 */
-    lcd_write_cmd(0x36); uint8_t mad[] = {0xC0}; lcd_write_data(mad, 1); /* MX+MY */
-    lcd_write_cmd(0x29); vTaskDelay(pdMS_TO_TICKS(20));   /* DISPON */
+    /* ST7735S 初始化序列（取自原固件已验证的 t5_init） */
+    const uint8_t fr1[] = {0x05, 0x3C, 0x3C};
+    const uint8_t fr3[] = {0x05, 0x3C, 0x3C, 0x05, 0x3C, 0x3C};
+    const uint8_t b4[]  = {0x03};
+    const uint8_t pw1[] = {0xA4, 0x04, 0x84};
+    const uint8_t pw2[] = {0xC8};
+    const uint8_t pw3[] = {0x0D, 0x00};
+    const uint8_t pw4[] = {0x8D, 0x2A};
+    const uint8_t pw5[] = {0x8D, 0xEE};
+    const uint8_t vm1[] = {0x1D};
+    const uint8_t gmp[] = {0x0C, 0x0A, 0x06, 0x00, 0x1A, 0x11, 0x0B, 0x0A,
+                           0x0B, 0x0C, 0x19, 0x33, 0x00, 0x06, 0x02, 0x10};
+    const uint8_t gmn[] = {0x0D, 0x0F, 0x03, 0x00, 0x11, 0x0A, 0x06, 0x08,
+                           0x09, 0x0D, 0x1C, 0x3A, 0x00, 0x09, 0x07, 0x10};
+
+    lcd_write_cmd(0x01); vTaskDelay(pdMS_TO_TICKS(200));   /* SWRESET */
+    lcd_write_cmd(0x11); vTaskDelay(pdMS_TO_TICKS(500));   /* SLPOUT */
+    lcd_write_cmd(0xB1); lcd_write_data(fr1, 3);
+    lcd_write_cmd(0xB2); lcd_write_data(fr1, 3);
+    lcd_write_cmd(0xB3); lcd_write_data(fr3, 6);
+    lcd_write_cmd(0xB4); lcd_write_data(b4, 1);
+    lcd_write_cmd(0xC0); lcd_write_data(pw1, 3);
+    lcd_write_cmd(0xC1); lcd_write_data(pw2, 1);
+    lcd_write_cmd(0xC2); lcd_write_data(pw3, 2);
+    lcd_write_cmd(0xC3); lcd_write_data(pw4, 2);
+    lcd_write_cmd(0xC4); lcd_write_data(pw5, 2);
+    lcd_write_cmd(0xC5); lcd_write_data(vm1, 1);
+    lcd_write_cmd(0x21);                                    /* INVON 反显 */
+    lcd_write_cmd(0x36); uint8_t mad[] = {0xC8}; lcd_write_data(mad, 1); /* MY|MX|BGR */
+    lcd_write_cmd(0x3A); uint8_t col[] = {0x05}; lcd_write_data(col, 1);  /* RGB565 */
+    lcd_write_cmd(0xE0); lcd_write_data(gmp, 16);
+    lcd_write_cmd(0xE1); lcd_write_data(gmn, 16);
+    lcd_write_cmd(0x13); vTaskDelay(pdMS_TO_TICKS(20));   /* NORON */
+    lcd_write_cmd(0x29); vTaskDelay(pdMS_TO_TICKS(150));   /* DISPON */
 
     lcd_clear(C_BLACK);
     lcd_flush();
