@@ -32,9 +32,10 @@ jobs:
         ls -l build/*.bin || true
         python -m esptool --chip esp32s3 merge-bin -o /tmp/fw.bin \
           --flash_mode dio --flash_freq 80m --flash_size 16MB \
-          0x1000 build/bootloader/bootloader.bin \
+          0x0 build/bootloader/bootloader.bin \
           0x8000 build/partition_table/partition-table.bin \
-          0x10000 build/scraper.bin > /tmp/merge.log 2>&1
+          0xd000 build/ota_data_initial.bin \
+          0x20000 build/scraper.bin > /tmp/merge.log 2>&1
         echo "merge_exit=$?"
         cat /tmp/merge.log
     - name: Report
