@@ -1,0 +1,53 @@
+name: scraper-build
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  b:
+    runs-on: ubuntu-latest
+    container: espressif/idf:release-v6.1
+    steps:
+    - uses: actions/checkout@v4
+    - name: Build
+      shell: bash
+      run: |
+        git config --global --add safe.directory '*'
+        cd scraper
+        . $IDF_PATH/export.sh
+        set +e
+        idf.py -DIDF_TARGET=esp32s3 build > /tmp/b.log 2>&1
+        echo "exit=$?"
+        tail -40 /tmp/b.log
+    - name: Merge
+      shell: bash
+      run: |
+        cd scraper
+        . $IDF_PATH/export.sh
+        set +e
+        python -m esptool --chip esp32s3 merge-bin -o /tmp/fw.bin \
+          --flash_mode dio --flash_freq 80m --flash_size 16MB \
+          0x1000 build/bootloader/bootloader.bin \
+          0x8000 build/partition_table/partition-table.bin \
+          0x10000 build/scraper.bin > /tmp/merge.log 2>&1
+        echo "merge_exit=$?"
+        cat /tmp/merge.log
+    - name: Report
+      if: always()
+      shell: bash
+      run: |
+        set +e
+        cp /tmp/b.log scraper-build-log.txt
+        cp /tmp/merge.log scraper-merge.log
+        grep -E "error:|fatal error" /tmp/b.log | head -n 200 > scraper-errors.txt
+        [ -f /tmp/fw.bin ] && cp /tmp/fw.bin firmware_scraper.bin
+        git config user.name "build-bot"
+        git config user.email "bot@example.com"
+        git checkout -B logs
+        git add -f scraper-build-log.txt scraper-merge.log scraper-errors.txt firmware_scraper.bin
+        git commit -m "scraper build"
+        git push -f origin logs
