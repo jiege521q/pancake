@@ -276,8 +276,10 @@ static void screen_refresh(void) {
 
 static void start_btn_isr(void* arg) {
     (void)arg;
+    /* 先确认引脚确实为低，滤除边沿毛刺；长按键抖动做 80ms 去抖 */
+    if (gpio_get_level(START_BUTTON_GPIO) != 0) return;
     int64_t now = esp_timer_get_time();
-    if (now - start_btn_us_ < 60000) return;
+    if (now - start_btn_us_ < 80000) return;
     start_btn_us_ = now;
     start_pressed_ = true;
 }
@@ -570,7 +572,10 @@ static void controller_task(void* arg) {
 
         if (start_pressed_) {
             start_pressed_ = false;
-            if (now - btn_last_ms_ >= 400) {
+            /* 二次确认：引脚仍为低才是真按下，滤除毛刺误触发 */
+            if (gpio_get_level(START_BUTTON_GPIO) != 0) {
+                ESP_LOGW(TAG, "启动键电平已恢复高，丢弃抖动触发");
+            } else if (now - btn_last_ms_ >= 400) {
                 btn_last_ms_ = now;
                 if (start()) ESP_LOGI(TAG, "开始电机");
                 else { stop(); ESP_LOGI(TAG, "已停止"); }
