@@ -580,15 +580,16 @@ static void lcd_init(void) {
     gpio_config(&bl);
     gpio_set_level(LCD_BL_GPIO, 1);
 
-    /* RST：高 10ms -> 低 100ms -> 高 200ms */
+    /* 等面板电源轨稳定，避免冷启动时初始化命令被丢掉 */
+    vTaskDelay(pdMS_TO_TICKS(150));
+
+    /* RST：先拉低 150ms 再释放，高电平保持 200ms 等面板内部复位完成 */
     gpio_config_t rst = {};
     rst.pin_bit_mask = 1ULL << LCD_RST_GPIO;
     rst.mode = GPIO_MODE_OUTPUT;
     gpio_config(&rst);
-    gpio_set_level(LCD_RST_GPIO, 1);
-    vTaskDelay(pdMS_TO_TICKS(10));
     gpio_set_level(LCD_RST_GPIO, 0);
-    vTaskDelay(pdMS_TO_TICKS(100));
+    vTaskDelay(pdMS_TO_TICKS(150));
     gpio_set_level(LCD_RST_GPIO, 1);
     vTaskDelay(pdMS_TO_TICKS(200));
 
@@ -612,6 +613,7 @@ static void lcd_init(void) {
     io_cfg.lcd_cmd_bits = 8;
     io_cfg.lcd_param_bits = 8;
     ESP_ERROR_CHECK(esp_lcd_new_panel_io_spi(SPI3_HOST, &io_cfg, &lcd_io_));
+    vTaskDelay(pdMS_TO_TICKS(10));
 
     /* ST7735S 初始化序列（取自原固件已验证的 t5_init） */
     const uint8_t fr1[] = {0x05, 0x3C, 0x3C};
@@ -650,6 +652,8 @@ static void lcd_init(void) {
 
     lcd_clear(C_BG);
     lcd_flush();
+    vTaskDelay(pdMS_TO_TICKS(50));
+    lcd_flush();   /* 冷启动后再补一帧，确保面板显存被正确锁存 */
     ESP_LOGI(TAG, "[LCD] ST7735S ready");
 }
 
