@@ -23,6 +23,7 @@
 #include <esp_lcd_io_spi.h>
 #include <esp_timer.h>
 #include <esp_log.h>
+#include <nvs_flash.h>
 #include <string.h>
 #include "font_cn.h"
 
@@ -62,6 +63,34 @@ static int motor_speed_  = 60;   /* 电机速度 % */
 static int run_time_s_   = 3;    /* 旋转时间 秒 */
 static int hall_target_  = 3;    /* 霍尔次数，0=不计数，纯定时停机 */
 static int edit_mode_   = 0;    /* 0=电机速 1=旋转时间 2=霍尔次数 */
+
+/* ---------- NVS 参数掉电保存 ---------- */
+#define NVS_NS "scraper"
+
+static int nvs_load_i(const char* key, int def) {
+    nvs_handle_t h;
+    int v = def;
+    if (nvs_open(NVS_NS, NVS_READWRITE, &h) == ESP_OK) {
+        if (nvs_get_i32(h, key, (int32_t*)&v) != ESP_OK) v = def;
+        nvs_close(h);
+    }
+    return v;
+}
+
+static void nvs_save_i(const char* key, int v) {
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS, NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_i32(h, key, v);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+}
+
+static void nvs_save_all(void) {
+    nvs_save_i("motor", motor_speed_);
+    nvs_save_i("time", run_time_s_);
+    nvs_save_i("hall", hall_target_);
+}
 
 /* ---------- 运行状态 ---------- */
 static volatile int phase_ = PK_IDLE;
@@ -376,6 +405,7 @@ static void handle_encoder(void) {
         case 1: set_param("time", run_time_s_ + steps); break;
         case 2: set_param("hall", hall_target_ + steps); break;
     }
+    nvs_save_all();   /* 改完即落盘，掉电不丢 */
     ESP_LOGI(TAG, "旋钮调整 模式=%d 电机速=%d 时间=%d 霍尔=%d",
              edit_mode_, motor_speed_, run_time_s_, hall_target_);
 }
@@ -476,18 +506,18 @@ static void lcd_init(void) {
     bl.pin_bit_mask = 1ULL << LCD_BL_GPIO;
     bl.mode = GPIO_MODE_OUTPUT;
     gpio_config(&bl);
-    gpio_set_level(LCD_BL_GPIO, 1);
+    gpio_set_level(LCD_BL_GPIO, 0);   /* 背光推迟到首帧刷完再开，避免冷启动白屏 */
 
     /* 等面板电源轨稳定，避免冷启动时初始化命令被丢掉 */
-    vTaskDelay(pdMS_TO_TICKS(150));
+    vTaskDelay(pdMS_TO_TICKS(300));
 
-    /* RST：先拉低 150ms 再释放，高电平保持 200ms 等面板内部复位完成 */
+    /* RST：先拉低 200ms 再释放，高电平保持 200ms 等面板内部复位完成 */
     gpio_config_t rst = {};
     rst.pin_bit_mask = 1ULL << LCD_RST_GPIO;
     rst.mode = GPIO_MODE_OUTPUT;
     gpio_config(&rst);
     gpio_set_level(LCD_RST_GPIO, 0);
-    vTaskDelay(pdMS_TO_TICKS(150));
+    vTaskDelay(pdMS_TO_TICKS(200));
     gpio_set_level(LCD_RST_GPIO, 1);
     vTaskDelay(pdMS_TO_TICKS(200));
 
@@ -552,6 +582,7 @@ static void lcd_init(void) {
     lcd_flush();
     vTaskDelay(pdMS_TO_TICKS(50));
     lcd_flush();   /* 冷启动后再补一帧，确保面板显存被正确锁存 */
+    gpio_set_level(LCD_BL_GPIO, 1);   /* 首帧就绪后再点亮背光 */
     ESP_LOGI(TAG, "[LCD] ST7735S ready");
 }
 
@@ -616,6 +647,18 @@ static void lcd_task(void* arg) {
 }
 
 void app_main(void) {
+    /* NVS：读取上次保存的参数 */
+    esp_err_t nvs_e = nvs_flash_init();
+    if (nvs_e == ESP_ERR_NVS_NO_FREE_PAGES || nvs_e == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        nvs_flash_erase();
+        nvs_flash_init();
+    }
+    motor_speed_ = nvs_load_i("motor", 60);
+    run_time_s_  = nvs_load_i("time", 3);
+    hall_target_ = nvs_load_i("hall", 3);
+    ESP_LOGI(TAG, "上电参数 电机速=%d 时间=%d 霍尔=%d",
+             motor_speed_, run_time_s_, hall_target_);
+
     init_gpio();
     init_pwm();
     lcd_init();
