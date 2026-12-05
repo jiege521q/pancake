@@ -377,13 +377,6 @@ static bool start(void) {
     return true;
 }
 
-static void stop(void) {
-    motor_off();
-    phase_ = PK_IDLE;
-    snprintf(screen_msg_, sizeof(screen_msg_), "停止");
-    ESP_LOGI(TAG, "停止（STOP），电机断电");
-}
-
 /* ================= 旋钮调参 ================= */
 
 static void set_param(const char* name, int v) {
@@ -606,10 +599,12 @@ static void controller_task(void* arg) {
             /* 二次确认：引脚仍为低才是真按下，滤除毛刺误触发 */
             if (gpio_get_level(START_BUTTON_GPIO) != 0) {
                 ESP_LOGW(TAG, "启动键电平已恢复高，丢弃抖动触发");
+            } else if (phase_ != PK_IDLE) {
+                /* 运行中再来的按键一律忽略，不停机 */
+                ESP_LOGW(TAG, "运行中，忽略本次启动按键");
             } else if (now - btn_last_ms_ >= 400) {
                 btn_last_ms_ = now;
                 if (start()) ESP_LOGI(TAG, "开始电机");
-                else { stop(); ESP_LOGI(TAG, "已停止"); }
             }
         }
 
